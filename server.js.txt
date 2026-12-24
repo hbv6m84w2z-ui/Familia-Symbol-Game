@@ -1,0 +1,49 @@
+'use strict';
+const express=require('express');
+const http=require('http');
+const {Server}=require('socket.io');
+const crypto=require('crypto');
+const path=require('path');
+const app=express(); const server=http.createServer(app);
+const io=new Server(server,{cors:{origin:false},pingTimeout:20000});
+app.use(express.static(path.join(__dirname,'public')));
+app.get('/health',(req,res)=>res.json({ok:true}));
+const rooms=new Map();
+const ICONS=['🍓','🍒','🍋','🍉','🍇','🍍','🥑','🥕','🍄','🌈','🌞','🌙','⭐','☁️','🔥','❄️','🌻','🌸','🌵','🌴','🦋','🐝','🐢','🦄','🐧','🦊','🐸','🐬','🐳','🐙','🦀','🐞','🐼','🐰','🐱','🐶','🦖','🍕','🍩','🧁','🍭','🎈','🎁','🎲','🎯','🎸','🎮','🚀','🚗','🚲','✈️','🏆','💎','💜','💚','⚽','🏀','🎨','🔑','👑','🧲','🪁','🧸','📚','⏰'];
+const random=n=>crypto.randomInt(n);
+function shuffle(a){for(let i=a.length-1;i>0;i--){const j=random(i+1);[a[i],a[j]]=[a[j],a[i]];}return a;}
+function cardPair(){const pool=shuffle([...ICONS]);const common=pool.pop();return {left:shuffle([common,...pool.splice(0,7)]),right:shuffle([common,...pool.splice(0,7)]),common};}
+function token(){return crypto.randomBytes(18).toString('hex');}
+function code(){let c;do{c=crypto.randomBytes(3).toString('hex').toUpperCase()}while(rooms.has(c));return c;}
+function active(room){return room.matches[room.current]||null;}
+function publicRoom(room,identity){const match=active(room);return {code:room.code,phase:room.phase,players:room.players.map(p=>({id:p.id,name:p.name,online:io.sockets.adapter.rooms.has('p:'+room.code+':'+p.id)})),matches:room.matches.map(m=>({id:m.id,stage:m.stage,players:m.players,scores:m.scores,round:m.round,winner:m.winner,done:m.done})),current:room.current,match:match?{...match,common:undefined,done:match.done}:null,champion:room.champion,viewer:{isHost:identity===room.host,playerId:room.players.find(p=>p.token===identity)?.id||null}};}
+function emitRoom(room){for(const s of io.sockets.sockets.values()){if(s.data.room===room.code){s.emit('state',publicRoom(room,s.data.token));}}}
+function buildMatches(ids){return [
+ ...[0,1,2,3].map(i=>({id:i+1,stage:'ربع النهائي',players:[ids[2*i],ids[2*i+1]],scores:[0,0],round:0,winner:null,done:false,cards:null,common:null})),
+ ...[0,1].map(i=>({id:i+5,stage:'نصف النهائي',players:[null,null],scores:[0,0],round:0,winner:null,done:false,cards:null,common:null})),
+ {id:7,stage:'النهائي',players:[null,null],scores:[0,0],round:0,winner:null,done:false,cards:null,common:null}
+];}
+function newRound(m){const {left,right,common}=cardPair();m.cards=[left,right];m.common=common;m.round++;}
+function finish(room,m){m.done=true;m.winner=m.scores[0]>m.scores[1]?m.players[0]:m.players[1];
+ if(m.id<=4){const next=room.matches[4+Math.floor((m.id-1)/2)]; next.players[(m.id-1)%2]=m.winner;}
+ else if(m.id<=6){room.matches[6].players[m.id-5]=m.winner;}
+ else {room.phase='finished';room.champion=m.winner;}}
+const errors={badroom:'الغرفة غير موجودة أو انتهت.',badtoken:'الجلسة غير معروفة.',full:'اكتمل عدد اللاعبين (٨).',started:'بدأت البطولة ولا يمكن إضافة لاعب.',badname:'اكتبي اسمًا من ٢ إلى ٢٠ حرفًا.',taken:'هذا الاسم مستخدم بالفعل.',host:'هذا الإجراء خاص بمنظّمة البطولة.',notready:'لازم يسجل ٨ لاعبين قبل البداية.',inactive:'المباراة غير متاحة حاليًا.',notplayer:'أنتِ/أنت مو أحد لاعبي هالمباراة.',round:'انتهت هذه الجولة.',wrong:'هذا الرمز غير مشترك؛ جرّبي مرة ثانية.'};
+function ack(cb,obj){if(typeof cb==='function')cb(obj)}
+function fail(cb,k){ack(cb,{ok:false,error:errors[k]||k});}
+function attach(socket,room,t){if(socket.data.room) socket.leave('r:'+socket.data.room);socket.data.room=room.code;socket.data.token=t;socket.join('r:'+room.code);const p=room.players.find(p=>p.token===t);if(p)socket.join('p:'+room.code+':'+p.id);}
+io.on('connection',socket=>{
+ socket.on('create',(payload,cb)=>{const roomCode=code(),host=token();const room={code:roomCode,host,players:[],phase:'lobby',matches:[],current:0,champion:null};rooms.set(roomCode,room);attach(socket,room,host);ack(cb,{ok:true,code:roomCode,token:host});emitRoom(room);});
+ socket.on('join',(payload={},cb)=>{const c=String(payload.code||'').trim().toUpperCase();const room=rooms.get(c);if(!room)return fail(cb,'badroom');let t=String(payload.token||'');let person=room.players.find(p=>p.token===t);if(t===room.host||person){attach(socket,room,t);ack(cb,{ok:true,code:c,token:t});emitRoom(room);return;}
+ if(payload.watch){attach(socket,room,'spectator:'+token());ack(cb,{ok:true,code:c,spectator:true});emitRoom(room);return;}
+ if(room.phase!=='lobby')return fail(cb,'started');if(room.players.length===8)return fail(cb,'full');const name=String(payload.name||'').trim().replace(/\s+/g,' ');if(name.length<2||name.length>20)return fail(cb,'badname');if(room.players.some(p=>p.name.toLowerCase()===name.toLowerCase()))return fail(cb,'taken');t=token();person={id:crypto.randomBytes(5).toString('hex'),token:t,name};room.players.push(person);attach(socket,room,t);ack(cb,{ok:true,code:c,token:t});emitRoom(room);});
+ socket.on('start',(payload,cb)=>{const room=rooms.get(socket.data.room);if(!room)return fail(cb,'badroom');if(socket.data.token!==room.host)return fail(cb,'host');if(room.players.length!==8)return fail(cb,'notready');if(room.phase!=='lobby')return fail(cb,'inactive');room.matches=buildMatches(shuffle(room.players.map(p=>p.id)));room.phase='playing';room.current=0;newRound(room.matches[0]);ack(cb,{ok:true});emitRoom(room);});
+ socket.on('pick',(payload,cb)=>{const room=rooms.get(socket.data.room);if(!room||room.phase!=='playing')return fail(cb,'inactive');const m=active(room);const player=room.players.find(p=>p.token===socket.data.token);if(!player||!m.players.includes(player.id))return fail(cb,'notplayer');if(m.done)return fail(cb,'round');if(Number(payload.round)!==m.round)return fail(cb,'round');if(!m.cards.flat().includes(payload.icon)||payload.icon!==m.common)return fail(cb,'wrong');const ix=m.players.indexOf(player.id);m.scores[ix]++; if(m.round===7){finish(room,m);}else{newRound(m);}ack(cb,{ok:true,scored:true});emitRoom(room);});
+ socket.on('next',(payload,cb)=>{const room=rooms.get(socket.data.room);if(!room)return fail(cb,'badroom');if(socket.data.token!==room.host)return fail(cb,'host');if(room.phase!=='playing'||!active(room).done)return fail(cb,'inactive');room.current++;const m=active(room);if(!m||!m.players.every(Boolean))return fail(cb,'inactive');newRound(m);ack(cb,{ok:true});emitRoom(room);});
+ socket.on('award',(payload,cb)=>{const room=rooms.get(socket.data.room);if(!room)return fail(cb,'badroom');if(socket.data.token!==room.host)return fail(cb,'host');const m=active(room);if(room.phase!=='playing'||m.done)return fail(cb,'inactive'); const index=Number(payload.index);if(index!==0&&index!==1)return fail(cb,'inactive');m.scores[index]++;if(m.round===7)finish(room,m);else newRound(m);ack(cb,{ok:true});emitRoom(room);});
+ socket.on('rename',(payload,cb)=>{const room=rooms.get(socket.data.room);if(!room||room.phase!=='lobby')return fail(cb,'inactive');const p=room.players.find(p=>p.token===socket.data.token);if(!p)return fail(cb,'notplayer');const name=String(payload.name||'').trim().slice(0,20);if(name.length<2)return fail(cb,'badname');if(room.players.some(x=>x.id!==p.id&&x.name.toLowerCase()===name.toLowerCase()))return fail(cb,'taken');p.name=name;ack(cb,{ok:true});emitRoom(room);});
+ socket.on('remove',(payload,cb)=>{const room=rooms.get(socket.data.room);if(!room)return fail(cb,'badroom');if(socket.data.token!==room.host)return fail(cb,'host');if(room.phase!=='lobby')return fail(cb,'inactive');room.players=room.players.filter(p=>p.id!==payload.id);ack(cb,{ok:true});emitRoom(room);});
+ socket.on('reset',(payload,cb)=>{const room=rooms.get(socket.data.room);if(!room)return fail(cb,'badroom');if(socket.data.token!==room.host)return fail(cb,'host');room.phase='lobby';room.matches=[];room.current=0;room.champion=null;ack(cb,{ok:true});emitRoom(room);});
+ socket.on('disconnect',()=>{const room=rooms.get(socket.data.room);if(room)setTimeout(()=>emitRoom(room),80);});
+});
+server.listen(process.env.PORT||3000,'0.0.0.0',()=>console.log('Family tournament on port',process.env.PORT||3000));
